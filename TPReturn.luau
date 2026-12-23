@@ -2,7 +2,8 @@
 local Build = {
     place = 86473586185495,
     curtainLimit = 52, -- 0036 FruitRun.home, studs along curtain
-    gateDistance = 6, -- 0063 Guide.curtainFront, studs
+    gateDistance = 6, -- extra walking distance inside the lobby
+    returnDistance = 24, -- fruit return landing on the forest side, in studs
     bagWait = 4, -- uncalibrated replication timeout
     inset = 4, -- uncalibrated lobby margin in studs
     streamWait = 2, hold = 1.2, -- native-southerner jump / World.teleport
@@ -114,11 +115,7 @@ local function includes(values,value)
     if type(values)=="string" then return values=="All" or values==value end
     return values[1]=="All" or table.find(values,value)~=nil
 end
-local function matches(tier, mutation, wanted, status)
-    if type(tier) ~= "string" or tier == "" then return false end
-    if mutation == nil or mutation == "" then mutation = "Normal" end -- 0086 QuestGuide
-    return includes(wanted,Build.eggTier[tier] or tier) and includes(status,mutation)
-end
+
 local function matchesFruit(name,mutation,wanted,status)
     if wanted[1]~="All" then
         local key=Build.fruitEgg[name]
@@ -137,9 +134,7 @@ local function freePop(label, price, colorIndex)
     local n = tonumber(string.match(label:gsub("×","x"), "^x(%d+%.?%d*)$"))
     return n ~= nil and ((colorIndex == 1 and n >= 1.5 and n <= 2.5) or (colorIndex == 2 and n == 5))
 end
-local function eligible(owner, uid, inside, locked, action)
-    return owner == uid and inside == true and not locked and action == "Take egg"
-end
+
 -- CLIENT
 assert(game.PlaceId == Build.place, "NC HUB: unsupported PlaceId")
 local player = game:GetService("Players").LocalPlayer
@@ -8123,9 +8118,14 @@ end
 createStudio()
 local tab = hub:AddTab({Title="Farm",Id="farm",Icon="swords"})
 local farm = tab:AddSection({Name="Trees & training",Column=1})
-local eggs = tab:AddSection({Name="Eggs & ground fruit",Column=2})
-local opt = {tier={"All"},mutation={"All"},zone=0}
+local fruitPanel = tab:AddSection({Name="Ground fruit",Column=2})
+local opt = {tier={"All"},mutation={"All"},zone=0,patrol=1}
 local training,farmEntry
+local cancelFilterPickup
+function Build.beginZone(n)
+    opt.patrol,opt.emptySince,opt.visited=n,nil,{}
+    opt.lastTree,opt.lastPos=nil,nil
+end
 local function resetEntry(start)
     if farmEntry and farmEntry.connection then farmEntry.connection:Disconnect() end
     farmEntry=start and {attempts=0,nextTry=0} or nil
@@ -8134,10 +8134,13 @@ local function setOption(key,value)
     local wasFarming=opt.chop or opt.fruit
     local wasTraining=opt.train
     opt[key]=value==true
+    if key=="special" and cancelFilterPickup then cancelFilterPickup() end
+    if key=="chop" or key=="fruit" or key=="train" then opt.walk=false end
+    if key=="chop" then Build.beginZone(1) end
     if key=="train" then training=opt.train and {} or nil end
-    if opt.train or not (opt.chop or opt.fruit) then
+    if opt.train or not (opt.chop or opt.fruit or opt.walk) then
         resetEntry(false)
-    elseif not wasFarming or wasTraining then
+    elseif (not wasFarming and not opt.walk) or wasTraining then
         resetEntry(true)
     end
 end
@@ -8153,35 +8156,43 @@ farm:AddDropdown({Id="farmZone",Name="Farm zone",Options=zoneNames,Default=zoneN
     local index=table.find(zoneNames,v)
     if index and opt.zone~=index-1 then
         opt.zone=index-1
+        Build.beginZone(1)
+        opt.walk=opt.zone>0 and not (opt.train or opt.chop or opt.fruit)
+        if cancelFilterPickup then cancelFilterPickup() end
+        resetEntry(not opt.train and (opt.walk or opt.chop or opt.fruit))
     end
 end})
 toggle(farm,"chop","Auto chop")
 toggle(farm,"fruit","Collect ground fruit")
-toggle(farm,"instant","Instant pickup • fruit + own eggs",true)
+toggle(farm,"instant","Instant pickup • ground fruit",true)
 toggle(farm,"safe","Auto TP when carrying",true)
+farm:AddSlider({Id="returnDistance",Name="Fruit TP • distance from curtain (studs)",
+    Min=12,Max=48,Step=2,Default=Build.returnDistance,Callback=function(value)
+        Build.returnDistance=math.clamp(tonumber(value) or 24,12,48)
+    end})
 toggle(farm,"respawn","Respawn after fruit delivery",true)
 toggle(farm,"train","Auto training • Base + Walk")
 toggle(farm,"pop","Tap free multipliers while training",true)
-local cancelFilterPickup
-local function eggFilter(key,title,values)
+local function fruitFilter(key,title,values)
     local control
-    control=eggs:AddDropdown({Id=key,Name=title,Options=values,Default=opt[key],Multi=true,Callback=function(v)
+    control=fruitPanel:AddDropdown({Id=key,Name=title,Options=values,Default=opt[key],Multi=true,Callback=function(v)
         opt[key]=selection(v)
         if cancelFilterPickup then cancelFilterPickup() end
-        if control and #v~=#opt[key] then control:Set(opt[key],true) end
+        if control and #v~=#opt[key] then control:SetValue(opt[key],true) end
     end})
 end
 
-eggFilter("tier","Egg tier",Build.tiers)
-eggFilter("mutation","Mutation",Build.mutations)
-toggle(eggs,"egg","Collect own eggs")
-local fruitInfo=eggs:AddParagraph({Name="Ground fruit matches",Description="Off"})
-local eggInfo=eggs:AddParagraph({Name="Egg matches",Description="Off • enable Collect own eggs"})
+fruitFilter("tier","Egg tier",Build.tiers)
+fruitFilter("mutation","Mutation",Build.mutations)
+toggle(fruitPanel,"special","Only fruit marked 1000%")
+
+local fruitInfo=fruitPanel:AddParagraph({Name="Ground fruit matches",Description="Off"})
+
 farm:AddButton({Name="TP to safe zone now",Callback=function() opt.tpNow=true end})
-local tpStatus=farm:AddParagraph({Name="Travel • v11",Description="Ready"})
+local tpStatus=farm:AddParagraph({Name="Travel • v14",Description="Ready"})
 local bagStatus=farm:AddParagraph({Name="Fruit bag",Description="Waiting for fruit"})
-local status=eggs:AddParagraph({Name="Activity",Description="Idle"})
-local pops=eggs:AddParagraph({Name="Train pops",Description="Off"})
+local status=fruitPanel:AddParagraph({Name="Activity",Description="Idle"})
+local pops=fruitPanel:AddParagraph({Name="Train pops",Description="Off"})
 hub:SelectTab("farm")
 local function mountAppearance()
     local state,host={},{}
@@ -8214,7 +8225,15 @@ local function release()
     held=nil
     if p then pcall(function() p:InputHoldEnd() end) end
 end
+function Build.clearPass(r)
+    if not r or not r.pass then return end
+    for _,links in pairs(r.pass) do
+        for _,link in ipairs(links) do link:Destroy() end
+    end
+    r.pass=nil
+end
 local function stopWalk()
+    Build.clearPass(route)
     route=nil
 
     if moving and moving.Parent then moving:Move(Vector3.zero) end
@@ -8235,7 +8254,7 @@ bind(player.CharacterRemoving,function()
     trip=nil
     opt.tpNow=false
     training=opt.train and {} or nil
-    resetEntry(not opt.train and (opt.chop or opt.fruit))
+    resetEntry(not opt.train and (opt.chop or opt.fruit or opt.walk))
     stop()
 end)
 
@@ -8435,6 +8454,54 @@ local function farmDirection(r,here,now,dt)
     if goalGap<r.best-0.25 then r.progress=now r.best=goalGap end
     return goalDelta/math.max(goalGap,step,0.01)
 end
+-- Pair only this avatar with nearby fixed obstacles, without changing map collision flags.
+function Build.passObstacles(r,char,root,now)
+    if r.nextScan and now<r.nextScan then return end
+    r.nextScan=now+0.075
+    local delta=(r.goal-root.Position)*flat
+    local gap=vector.magnitude(delta)
+    if gap<0.45 then Build.clearPass(r) return end
+    local direction=delta/gap
+    local ahead=math.min(gap,math.clamp(r.h.WalkSpeed*0.15+3,5,16))
+    local center=root.Position+direction*(ahead/2)
+    local query=OverlapParams.new()
+    query.FilterType=Enum.RaycastFilterType.Exclude
+    local curtain=child(child(workspace,"Lobby"),"ForestCurtain")
+    query.FilterDescendantsInstances=curtain and {char,curtain} or {char}
+    query.RespectCanCollide=true
+    local box=CFrame.lookAt(center,center+direction)
+    local nearby=workspace:GetPartBoundsInBox(box,Vector3.new(6,4,ahead+6),query)
+    local active={}
+    local feet=root.Position.Y-landingHeight(char,r.h,root)+0.2
+    r.pass=r.pass or {}
+    for _,part in ipairs(nearby) do
+        if not part.Anchored or not part.CanCollide or part:IsA("Terrain") or part.Name=="Ground"
+            or part.Name=="Plate" or part.Name=="Baseplate" or part.Name=="Floor" then continue end
+        local cf,size=part.CFrame,part.Size
+        local top=part.Position.Y+0.5*(math.abs(cf.RightVector.Y)*size.X
+            +math.abs(cf.UpVector.Y)*size.Y+math.abs(cf.LookVector.Y)*size.Z)
+        if top<=feet+0.8 then continue end
+        active[part]=true
+        if not r.pass[part] then
+            local links={}
+            r.pass[part]=links
+            for _,body in ipairs(char:GetChildren()) do
+                if body:IsA("BasePart") then
+                    local link=Instance.new("NoCollisionConstraint")
+                    table.insert(links,link)
+                    link.Part0,link.Part1=body,part
+                    link.Parent=body
+                end
+            end
+        end
+    end
+    for part,links in pairs(r.pass) do
+        if not active[part] then
+            for _,link in ipairs(links) do link:Destroy() end
+            r.pass[part]=nil
+        end
+    end
+end
 local function runFarm(dt)
     local r=route
     if not r or not r.farm then return end
@@ -8448,6 +8515,14 @@ local function runFarm(dt)
     local now=os.clock()
     if now-r.updated>0.55 then stopWalk() return end
     if r.pending then return end
+    if not r.passFailed then
+        local ok,err=pcall(Build.passObstacles,r,char,root,now)
+        if not ok then
+            Build.clearPass(r)
+            r.passFailed=true
+            warn("[TPReturn] Farm collision: "..tostring(err))
+        end
+    end
     local direction=farmDirection(r,root.Position,now,dt)
     if not (vector.magnitude(direction)<=1.001) then stopWalk() return end
     moving=h
@@ -8491,7 +8566,13 @@ local function travel(h,here,target,pos,offset,msg,mode)
         r.zone=opt.zone
         r.updated=now
         route=r
-        task.spawn(plan,r,here)
+        if mode and retry==0 and math.abs(goal.Y-here.Y)<=8 then
+            -- Try a direct run first. Replan along waypoints if progress stalls.
+            r.pending=false
+            r.points={}
+        else
+            task.spawn(plan,r,here)
+        end
     end
     r.updated=now
     if r.pending then return "Planning • "..msg end
@@ -8526,20 +8607,29 @@ local function promptPos(prompt)
     if parent:IsA("Attachment") then return parent.WorldPosition end
     if parent:IsA("BasePart") or parent:IsA("Model") then return parent:GetPivot().Position end
 end
+function Build.zoneNumber(zone)
+    local n=tonumber((zone:GetAttribute("Zone"))) or tonumber((zone:GetAttribute("ZoneId")))
+        or tonumber(zone.Name) or tonumber((zone.Name:lower():match("^zone[%s_%-]*(%d+)$")))
+        or table.find(Build.zones,zone.Name)
+    if n and Build.zones[n] then return n end
+end
 local function farmGround(id,here)
     local folder=child(child(workspace,"Lobby"),"TreeZones")
     if not folder then return end
-    local best,dist=nil,math.huge
-    for i,zone in ipairs(folder:GetChildren()) do
-        if i>512 then break end
-        local n=zone:GetAttribute("Zone")
-        local ground=child(zone,"Ground")
-        if type(n)=="number" and Build.zones[n] and (id==0 or n==id) and ground and ground:IsA("BasePart") then
-            local gap=vector.magnitude(ground.Position-here)
+    local best,dist,step,delta=nil,math.huge,nil,math.huge
+    for _,zone in ipairs(folder:GetChildren()) do
+        local ground=zone:FindFirstChild("Ground",true)
+        if not ground or not ground:IsA("BasePart") then continue end
+        local n=Build.zoneNumber(zone) or Build.zoneNumber(ground)
+        if n and (id==0 or n==id) then
+            local gap=vector.magnitude((ground.Position-here)*flat)
             if gap<dist then best,dist=ground,gap end
+        elseif n and math.abs(n-id)<delta then
+            step,delta=ground,math.abs(n-id)
         end
     end
-    return best
+    -- While a distant zone streams in, walk via the closest loaded zone number.
+    return best,step
 end
 local function inFarmZone(id,ground,pos)
     return id==0 or contains(ground,pos)
@@ -8570,10 +8660,31 @@ local function groundIndex()
     guideIndex=index
     return index
 end
+function Build.marked(text)
+    if type(text)~="string" then return false end
+    local plain=text:gsub("<[^>]->",""):gsub("(%d),(%d%d%d)","%1%2")
+    for number in plain:gmatch("([%d%.]+)%s*%%") do
+        if tonumber(number)==1000 then return true end
+    end
+    return false
+end
+function Build.specialFruit(item)
+    if Build.marked(item.Name) or Build.marked(item:GetAttribute("Fruit"))
+        or Build.marked(item:GetAttribute("Mutation")) then return true end
+    for _,v in ipairs(item:GetDescendants()) do
+        if v:IsA("TextLabel") or v:IsA("TextButton") then
+            if v.Visible and Build.marked(v.Text) then return true end
+        elseif v:IsA("ProximityPrompt") and (Build.marked(v.ObjectText) or Build.marked(v.ActionText)) then
+            return true
+        end
+    end
+    return false
+end
 local function allowedFruit(item,index)
     if not item:IsA("Model") then return false end
     local owner=item:GetAttribute("OnlyFor")
     if owner~=nil and owner~=player.UserId then return false end
+    if opt.special and not Build.specialFruit(item) then return false end
     if opt.tier[1]=="All" and opt.mutation[1]=="All" then return true end
     local name=item:GetAttribute("Fruit")
     local mutation=item:GetAttribute("Mutation")
@@ -8600,43 +8711,28 @@ end
 local function filterIndex()
     if opt.tier[1]~="All" or opt.mutation[1]~="All" then return groundIndex() end
 end
-local function findPrompt(folder,egg,here,ground)
-    local best,dist,chosen=nil,math.huge,nil
-    local index
-    if not egg then index=filterIndex() end
+local function findFruitPrompt(folder,here,ground)
     if not folder then
-        if not egg then report(fruitInfo,"Waiting for GroundFruits") end
-        if egg then report(eggInfo,"Waiting for own incubators") end
+        report(fruitInfo,"Waiting for GroundFruits")
         return
     end
-    local total,matched,available=0,0,0
-    for i,item in ipairs(folder:GetChildren()) do
-        if i>512 then break end
-        local p
-        if egg then
-            if item:GetAttribute("OwnerUserId")~=player.UserId or item:GetAttribute("EggInside")~=true
-                or item:GetAttribute("Locked") then continue end
-            total+=1
-            if not matches(item:GetAttribute("EggTier"),item:GetAttribute("EggMutation"),opt.tier,opt.mutation) then continue end
-            matched+=1
-            p=item:FindFirstChild("EggPrompt",true)
-            if not p or not p:IsA("ProximityPrompt") or not eligible(item:GetAttribute("OwnerUserId"),player.UserId,
-                item:GetAttribute("EggInside"),item:GetAttribute("Locked"),p.ActionText) then continue end
-        else
-            if not allowedFruit(item,index) then continue end
-            p=item:FindFirstChildWhichIsA("ProximityPrompt",true)
-            if not p or p.Name=="StealPrompt" or p.Name=="EggPrompt" then continue end
-        end
+    local best,dist,chosen=nil,math.huge,nil
+    local index=filterIndex()
+    local available=0
+    for _,item in ipairs(folder:GetChildren()) do
+        if not allowedFruit(item,index) then continue end
+        local p=item:FindFirstChildWhichIsA("ProximityPrompt",true)
+        if not p or p.Name=="StealPrompt" or p.Name=="EggPrompt" then continue end
         if not p.Enabled then continue end
         local pos=promptPos(p)
-        if pos and (egg or inFarmZone(opt.zone,ground,pos)) then
+        local zone=opt.chop and opt.zone==0 and opt.patrol or opt.zone
+        if pos and inFarmZone(zone,ground,pos) then
             available+=1
             local gap=vector.magnitude(pos-here)
             if gap<dist then best,dist,chosen=p,gap,item end
         end
     end
-    if egg then report(eggInfo,string.format("%d/%d match • %d ready",matched,total,available)) end
-    if not egg then report(fruitInfo,tostring(available).." ready in selected zone") end
+    report(fruitInfo,tostring(available).." ready in selected zone")
     return best,dist,chosen
 end
 local function axeSwing(char,h)
@@ -8733,7 +8829,7 @@ local function returnTP(char,h,root,here,approach)
     local t=trip
     if not t.streamed and now<t.deadline then return "TP • loading lobby" end
     local function validLanding(p)
-        if t.approach then return inTrees(p) and not zones.isSafe(p) end
+        if t.approach then return inTrees(p) and not zones.isLobby(p) and not zones.isSafe(p) end
         return inLobby(zones,p)
     end
     if root~=t.root or not validLanding(t.point) then return endTrip("TP • destination changed") end
@@ -8789,7 +8885,7 @@ local function pressTravel(e)
     local pressed=false
     local ok,problem=pcall(function()
         device:SendMousePosition(point)
-        if e and (farmEntry~=e or e.activated or opt.train or not (opt.chop or opt.fruit)) then return end
+        if e and (farmEntry~=e or e.activated or opt.train or not (opt.chop or opt.fruit or opt.walk)) then return end
         if not e and not opt.train then return end
         if not ready() or input:IsMouseButtonPressed(mouse) or not b.Parent
             or not buttons.Visible or not base.Visible or not b.Visible or not unobstructed(b,point) then return end
@@ -8825,7 +8921,12 @@ local function startFarm(e,here)
         return
     end
     if now<e.nextTry then return e.message end
-    if e.attempts>=2 then return "Farm • press the game Farm button" end
+    e.started=e.started or now
+    if e.attempts>=2 or now-e.started>=5 then
+        resetEntry(false)
+        report(tpStatus,"Farm • walking to zone")
+        return
+    end
     local sent,reason=pressTravel(e)
     if sent then
         e.attempts+=1
@@ -8884,7 +8985,7 @@ local quickAttempt
 cancelFilterPickup=function()
     if held then release() nextPickup=0 end
     quickAttempt=nil
-    if route and (route.farm=="fruit" or route.target.Name=="EggPrompt") then stopWalk() end
+    if route and route.farm=="fruit" then stopWalk() end
 end
 local function pickup(p,d)
     local now=os.clock()
@@ -8944,14 +9045,54 @@ local function gatePoints(plate,curtain,blocker)
         return contains(plate,p) and not inTrees(p) and not inParts(child(workspace,"Plots"),"Plate",p)
     end
     local goal=landingPoint(plate.Position,origin,origin,safe)
-    if not goal then return end
+    if not goal then
+        for distance=20,math.min(length,96),4 do
+            local p=origin+inward*distance
+            if safe(p) then goal=p break end
+        end
+    end
+    if not goal then return nil,nil,origin end
     local deeper=goal+inward*Build.gateDistance
     if safe(deeper) then goal=deeper end
-    for _,distance in ipairs({Build.gateDistance,12,24}) do
+    -- Prefer the requested clearance. Never land in a plot or inside the lobby.
+    local function approachAt(distance)
         local p=origin-inward*distance
-        if inTrees(p) then return goal,p end
+        if inTrees(p) and not contains(plate,p) and not inParts(child(workspace,"Plots"),"Plate",p) then
+            return p
+        end
     end
-    return goal
+    for distance=Build.returnDistance,48,2 do
+        local p=approachAt(distance)
+        if p then return goal,p,origin end
+    end
+    for distance=Build.returnDistance-2,12,-2 do
+        local p=approachAt(distance)
+        if p then return goal,p,origin end
+    end
+    return goal,nil,origin
+end
+-- Keep a position only. The streamed model itself may disappear in distant zones.
+function Build.rememberGate()
+    local lobby=child(workspace,"Lobby")
+    local curtain=child(lobby,"ForestCurtain")
+    local blocker=child(curtain,"Blocker")
+    if blocker and blocker:IsA("BasePart") then
+        Build.lastGate=blocker.Position
+    elseif curtain and curtain:IsA("Model") and curtain:FindFirstChildWhichIsA("BasePart",true) then
+        Build.lastGate=curtain:GetPivot().Position
+    end
+    return Build.lastGate
+end
+function Build.requestGate(d,point)
+    local now=os.clock()
+    d.loadingSince=d.loadingSince or now
+    if d.loading or now<(d.nextLoad or 0) then return end
+    d.loading=true
+    d.nextLoad=now+Build.streamWait+1
+    task.spawn(function()
+        pcall(function() player:RequestStreamAroundAsync(point,Build.streamWait) end)
+        d.loading=false
+    end)
 end
 local function deliverFruit(d,char,h,root,here)
     release()
@@ -8959,33 +9100,71 @@ local function deliverFruit(d,char,h,root,here)
     local plate=child(lobby,"Plate")
     local curtain=child(lobby,"ForestCurtain")
     local blocker=child(curtain,"Blocker")
-    if not plate or not plate:IsA("BasePart") or not curtain or not curtain:IsA("Model") then
-        stopWalk()
-        return "Fruit • waiting for lobby gate"
-    end
-    if blocker and not blocker:IsA("BasePart") then blocker=nil end
-    if not d.goal then
-        d.goal,d.approach=gatePoints(plate,curtain,blocker)
-        if not d.goal then stopWalk() return "Fruit • waiting for safe landing" end
-    end
     if root.Anchored or h.SeatPart then stopWalk() return "Fruit • waiting for character" end
+    if blocker and not blocker:IsA("BasePart") then blocker=nil end
+    if not plate or not plate:IsA("BasePart") or not curtain or not curtain:IsA("Model")
+        or not (blocker or curtain:FindFirstChildWhichIsA("BasePart",true)) then
+        local point=Build.lastGate or (plate and plate:IsA("BasePart") and plate.Position) or Vector3.zero
+        Build.requestGate(d,point)
+        if os.clock()-d.loadingSince>=Build.streamWait then
+            local first,step=farmGround(1,here)
+            local toward=Build.lastGate or (first or step) and (first or step).Position
+            if toward and vector.magnitude((toward-here)*flat)>12 then
+                return travel(h,here,workspace,toward,10,"Fruit • loading gate while walking")
+            end
+        end
+        stopWalk()
+        return "Fruit • streaming lobby gate"
+    end
+    if not d.goal then
+        d.goal,d.approach,d.gate=gatePoints(plate,curtain,blocker)
+        if not d.goal or (not d.approach and vector.magnitude((d.gate-here)*flat)>Build.returnDistance+2) then
+            Build.requestGate(d,d.gate or plate.Position)
+            if os.clock()-d.loadingSince<Build.streamWait then
+                d.goal=nil
+                stopWalk()
+                return "Fruit • loading forest entrance"
+            end
+            if not d.goal then
+                if d.gate and vector.magnitude((d.gate-here)*flat)>10 then
+                    return travel(h,here,curtain,d.gate,7,"Fruit • approaching entrance")
+                end
+                stopWalk()
+                return "Fruit • no valid lobby floor near entrance"
+            end
+        end
+    end
     if not d.walk then
         stopWalk()
-        if d.approach and inTrees(here) and vector.magnitude(here-d.approach)>Build.gateDistance
-            and not (trip and (trip.landed or trip.message)) then
-            return returnTP(char,h,root,here,d.approach)
+        if trip and trip.approach and trip.landed then
+            if os.clock()-trip.landed<Build.hold then return "Fruit • checking TP landing" end
+            local errorXZ=vector.magnitude((here-trip.point)*flat)
+            if errorXZ>6 and inTrees(here) then
+                d.notice="TP moved • walking from current position"
+            end
+        elseif d.approach and inTrees(here) and not (trip and trip.message) then
+            local clearance=vector.magnitude((d.approach-d.gate)*flat)
+            local gapToGate=vector.magnitude((here-d.gate)*flat)
+            if gapToGate>clearance+2 and vector.magnitude((here-d.approach)*flat)>3 then
+                local msg=returnTP(char,h,root,here,d.approach)
+                return msg.." • "..math.round(clearance).." studs"
+            end
         end
         d.walk=true
         trip=nil
         opt.tpNow=false
     end
-    if blocker and blocker.CanCollide and inTrees(here) then
+    if blocker and blocker.CanCollide and not (contains(plate,here) and not inTrees(here)) then
+        local gateGap=vector.magnitude((d.gate-here)*flat)
+        if gateGap>9 then
+            return travel(h,here,blocker,d.gate,7,"Fruit • approaching closed curtain")
+        end
         stopWalk()
-        return "Fruit • waiting for curtain to open"
+        return "Fruit • at gate, waiting for curtain to open"
     end
     local gap=vector.magnitude((d.goal-here)*Vector3.new(1,0,1))
     if gap>1.5 then
-        return travel(h,here,plate,d.goal,0,"Walking fruit through curtain")
+        return travel(h,here,plate,d.goal,0,d.notice or "Walking fruit through curtain")
     end
     stopWalk()
     d.waiting=d.waiting or os.clock()
@@ -9051,10 +9230,11 @@ local function waitForRespawn(char,h,root)
     respawn=nil
     quickAttempt=nil
     nextHit,nextPickup=0,0
-    resetEntry(not opt.train and (opt.chop or opt.fruit))
+    resetEntry(not opt.train and (opt.chop or opt.fruit or opt.walk))
     return "Respawned • resuming"
 end
 local function tickFarm()
+    Build.rememberGate()
     local char=player.Character
     local root=child(char,"HumanoidRootPart")
     local h=char and char:FindFirstChildOfClass("Humanoid")
@@ -9063,7 +9243,11 @@ local function tickFarm()
         report(tpStatus,message)
         return message
     end
-    if not ready() or not root or not h or h.Health<=0 then stop() return "Paused" end
+    if not ready() or not root or not h or h.Health<=0 then
+        stop()
+        return not focused and "Paused • window inactive" or menu.MenuIsOpen and "Paused • menu open"
+            or input:GetFocusedTextBox() and "Paused • text input" or "Paused • waiting for character"
+    end
     local here=root.Position
     local id=player:GetAttribute("PlotId")
     local plot=id and child(child(workspace,"Plots"),"Plot"..id)
@@ -9129,26 +9313,40 @@ local function tickFarm()
     end
     local p,d,fruitItem
     if not opt.fruit then report(fruitInfo,"Off") end
-    if opt.egg then
-        local tool=char:FindFirstChildOfClass("Tool")
-        if tool and tool:GetAttribute("Fruit") then h:UnequipTools() end
-        p,d=findPrompt(child(plot,"Incubators"),true,here)
-    else
-        report(eggInfo,"Off • enable Collect own eggs")
-    end
-    local ground
-    if not p and (opt.chop or opt.fruit) then
-        ground=farmGround(opt.zone,here)
-        if opt.zone~=0 and not ground then
+
+    local ground,step
+    local patrol=opt.chop and opt.zone==0
+    local zone=patrol and opt.patrol or opt.zone
+    if opt.chop or opt.fruit or opt.walk then
+        ground,step=farmGround(zone,here)
+        if zone~=0 and not ground then
+            if step and vector.magnitude((step.Position-here)*flat)>4 then
+                return travel(h,here,step,step.Position,0,"Loading • "..zoneNames[zone+1],
+                    opt.chop and "chop" or opt.fruit and "fruit" or "walk")
+            end
             stop()
-            return "Waiting for zone • "..zoneNames[opt.zone+1]
+            if patrol then
+                opt.emptySince=opt.emptySince or os.clock()
+                if os.clock()-opt.emptySince>=Build.streamWait then
+                    Build.beginZone(zone%#Build.zones+1)
+                end
+            end
+            return "Waiting for zone • "..zoneNames[zone+1]
+        end
+        if opt.walk then
+            if not contains(ground,here) then
+                return travel(h,here,ground,ground.Position,0,"Running to "..zoneNames[zone+1],"walk")
+            end
+            opt.walk=false
+            stop()
+            return "Arrived • "..zoneNames[zone+1]
         end
     end
-    if not p and opt.fruit then p,d,fruitItem=findPrompt(child(workspace,"GroundFruits"),false,here,ground) end
+    if opt.fruit then p,d,fruitItem=findFruitPrompt(child(workspace,"GroundFruits"),here,ground) end
     if not p or not opt.instant then quickAttempt=nil end
     if held and (held~=p or os.clock()>=releaseAt or d>held.MaxActivationDistance) then release() end
     if p then
-        if d>p.MaxActivationDistance*0.9 then return travel(h,here,p,promptPos(p),p.MaxActivationDistance*0.45,"Approaching "..p.Name,p.Name~="EggPrompt" and "fruit" or nil) end
+        if d>p.MaxActivationDistance*0.9 then return travel(h,here,p,promptPos(p),p.MaxActivationDistance*0.45,"Approaching "..p.Name,"fruit") end
         stopWalk()
         if fruitItem and (not opt.fruit or fruitItem.Parent~=child(workspace,"GroundFruits")
             or not p:IsDescendantOf(fruitItem) or not allowedFruit(fruitItem,filterIndex())) then
@@ -9159,17 +9357,25 @@ local function tickFarm()
     end
     if opt.chop then
         local best,dist=nil,math.huge
-        for i,tree in ipairs(tags:GetTagged("FruitTree")) do
-            if i>2048 then break end
+        local lastTree=opt.lastTree
+        if patrol and lastTree and (not lastTree.Parent or lastTree:GetAttribute("State")~="Standing"
+            or (lastTree:GetAttribute("Health") or 1)<=0) then
+            opt.visited[opt.lastPos]=true
+            opt.lastTree,opt.lastPos=nil,nil
+        end
+        for _,tree in ipairs(tags:GetTagged("FruitTree")) do
             if tree:IsDescendantOf(workspace) and tree:IsA("Model") and tree:GetAttribute("State")=="Standing"
                 and (tree:GetAttribute("Health") or 1)>0 then
                 local pos=tree:GetPivot().Position
-                if not inFarmZone(opt.zone,ground,pos) then continue end
+                if not inFarmZone(zone,ground,pos) then continue end
+                if patrol and opt.visited[pos] then continue end
                 local gap=vector.magnitude((pos-here)*Vector3.new(1,0,1))-math.clamp(tree:GetAttribute("TrunkRadius") or 0,0,100)
                 if gap<dist then best,dist=tree,gap end
             end
         end
         if best then
+            opt.emptySince=nil
+            if patrol then opt.lastTree=best opt.lastPos=best:GetPivot().Position end
             if dist>Build.reach-1 then
                 local radius=math.clamp(best:GetAttribute("TrunkRadius") or 0,0,100)
                 return travel(h,here,best,best:GetPivot().Position,radius+Build.reach*0.6,"Approaching "..best.Name,"chop")
@@ -9179,15 +9385,23 @@ local function tickFarm()
         end
     end
     if ground and (opt.chop or opt.fruit) then
-        local label=zoneNames[opt.zone+1]
-        if not contains(ground,here) and (opt.zone~=0 or not inTrees(here)) then
+        local label=zoneNames[zone+1]
+        if not contains(ground,here) and (zone~=0 or not inTrees(here)) then
+            opt.emptySince=nil
             return travel(h,here,ground,ground.Position,0,"Running to "..label,opt.chop and "chop" or "fruit")
         end
         stopWalk()
+        if patrol then
+            opt.emptySince=opt.emptySince or os.clock()
+            if os.clock()-opt.emptySince>=Build.streamWait then
+                Build.beginZone(zone%#Build.zones+1)
+                return "Next zone • "..zoneNames[opt.patrol+1]
+            end
+        end
         return "Waiting for targets • "..label
     end
     stopWalk()
-    return opt.egg and "Waiting for matching egg" or "Idle"
+    return "Idle"
 end
 local running=true
 local function shutdown()
@@ -9206,7 +9420,7 @@ task.spawn(function()
         local ok,msg=pcall(tickFarm)
         if not ok then
             stop()
-            if last[status]~=tostring(msg) then warn("[TPReturn v11] "..tostring(msg)) end
+            if last[status]~=tostring(msg) then warn("[TPReturn v14] "..tostring(msg)) end
         end
         report(status,tostring(msg))
         if not respawn and ready() then
