@@ -10227,4 +10227,137 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         regControl("gameAutoLevel", pf:AddToggle({ Name = "Game: Auto Level", Default = cfg.gameAutoLevel, Callback = function(v) setField("gameAutoLevel", v == true) end }))
         regControl("gameAutoEquip", pf:AddToggle({ Name = "Game: Auto Equip", Default = cfg.gameAutoEquip, Callback = function(v) setField("gameAutoEquip", v == true) end }))
         regControl("gameAutoLoot", pf:AddToggle({ Name = "Game: Auto Loot (15m)", Default = cfg.gameAutoLoot, Callback = function(v) setField("gameAutoLoot", v == true) end }))
-... [truncated for diff preview]
+        regControl("gameCalm", pf:AddToggle({ Name = "Game: Calm Effects", Default = cfg.gameCalm, Callback = function(v) setField("gameCalm", v == true) end }))
+        regControl("gameNoAtomic", pf:AddToggle({ Name = "Game: Disable Atomic Cutscene", Default = cfg.gameNoAtomic, Callback = function(v) setField("gameNoAtomic", v == true) end }))
+        regControl("gameMuteMusic", pf:AddToggle({ Name = "Game: Mute Music", Default = cfg.gameMuteMusic, Callback = function(v) setField("gameMuteMusic", v == true) end }))
+        regControl("gameResetFloor", pf:AddSlider({ Name = "Game: Infinite Reset Floor", Min = 0, Max = 500, Default = cfg.gameResetFloor, Increment = 10, Rounding = 0, Callback = function(v) setField("gameResetFloor", math.floor(tonumber(v) or 0)) end }))
+        pf:AddButton({ Name = "Sync Game Settings Now", Callback = function() task.spawn(syncGameSettings) end })
+    end
+
+    local function mountSettingsTab()
+        local tab = window:AddTab({ Id = "Settings", Title = "Settings", Icon = "settings", Order = 900 })
+        local sec = tab:AddSection({ Name = "Hub Controls", Column = 2 })
+        sec:AddButton({ Name = "Rejoin Server", Callback = doRejoin })
+        sec:AddButton({ Name = "Unload Hub", Callback = function() hub.Destroy() end })
+    end
+
+    mountFarmTab()
+    mountBossTab()
+    mountSummonTab()
+    mountRewardsTab()
+    mountGearTab()
+    mountTradeTab()
+    mountMultiTab()
+    mountSettingsTab()
+
+    ---------------------------------------------------------------- status ticker
+    startLoop(1.5, function()
+        if statusLabels.farm then pcall(function() statusLabels.farm:SetDescription(st.farmStatus) end) end
+        if statusLabels.speed then pcall(function() statusLabels.speed:SetDescription(st.speedStatus) end) end
+        if statusLabels.wb then pcall(function() statusLabels.wb:SetDescription(st.wbStatus) end) end
+        if statusLabels.guild then pcall(function() statusLabels.guild:SetDescription(st.guildStatus) end) end
+        if statusLabels.arena then pcall(function() statusLabels.arena:SetDescription(st.arenaStatus) end) end
+        if statusLabels.summon then pcall(function() statusLabels.summon:SetDescription(st.summonStatus) end) end
+        if statusLabels.pets then
+            local petCount = 0
+            if st.profile and type(st.profile.pets) == "table" then
+                for _ in pairs(st.profile.pets) do petCount += 1 end
+            end
+            pcall(function() statusLabels.pets:SetDescription(string.format("Eggs: %d | Pets: %d", curMat("capsuleToken"), petCount)) end)
+        end
+        if statusLabels.rewards then pcall(function() statusLabels.rewards:SetDescription(st.rewardsStatus) end) end
+        if statusLabels.gear then pcall(function() statusLabels.gear:SetDescription(st.gearStatus) end) end
+        if statusLabels.power then pcall(function() statusLabels.power:SetDescription(st.powerStatus) end) end
+        if statusLabels.trade then pcall(function() statusLabels.trade:SetDescription(st.tradeStatus) end) end
+        if statusLabels.multi then
+            pcall(function()
+                statusLabels.multi:SetDescription(string.format("@%s (%d)\nMode: %s | File: %s\n%s",
+                    player and player.Name or "?", userId,
+                    cfg.useSharedConfig and "SHARED" or "PER-ACCOUNT",
+                    activeConfigPath(), st.multiStatus))
+            end)
+        end
+        if hub.studio and type(hub.studio.refresh) == "function" then
+            pcall(hub.studio.refresh)
+        end
+    end)
+
+    ---------------------------------------------------------------- shutdown & cleanup
+    function hub.Destroy()
+        if not hub.alive then return end
+        hub.alive = false
+        restoreSpeedHooks()
+        if hub.tradeCtl and type(hub.tradeCtl.cancel) == "function" then
+            pcall(hub.tradeCtl.cancel)
+        end
+        saveNow()
+        for _, c in ipairs(hub.conns) do
+            pcall(function() c:Disconnect() end)
+        end
+        table.clear(hub.conns)
+        if hub.renderOff then
+            hub.renderOff = false
+            pcall(function() RunService:Set3dRenderingEnabled(true) end)
+        end
+        if hub.fpsCapped and type(setfpscap) == "function" then
+            hub.fpsCapped = false
+            pcall(setfpscap, 0)
+        end
+        destroyCover()
+        if shared._ncAbsShutdown == hub.Destroy then
+            shared._ncAbsShutdown = nil
+        end
+        if hub.window then
+            pcall(function() hub.window:Destroy() end)
+        end
+        if type(env) == "table" and env.NC_ABS == hub then
+            env.NC_ABS = nil
+        end
+    end
+
+    shared._ncAbsShutdown = hub.Destroy
+    if window.Gui and window.Gui.Destroying then
+        bindConn(window.Gui.Destroying, function()
+            if hub.alive then hub.Destroy() end
+        end)
+    end
+
+    -- Apply saved performance settings + mount GUI Studio & UiPolish
+    applyPerf()
+    if cfg.speed3x or (tonumber(cfg.battleSpeed) or 1) > 1 then
+        applyBattleSpeed()
+    end
+    if extActive then
+        if extMeta.syncGameSettings then
+            task.spawn(syncGameSettings)
+        end
+        if extMeta.autoRedeemCodes and cfg.promoCodes ~= "" then
+            task.spawn(function()
+                for code in tostring(cfg.promoCodes):gmatch("[^,;%s]+") do
+                    req("code", code)
+                    task.wait(0.35)
+                end
+            end)
+        end
+        if extMeta.hideGui and window and type(window.Hide) == "function" then
+            task.delay(0.5, function() pcall(function() window:Hide() end) end)
+        end
+    end
+    restoreIdent()
+    do
+        local _ncGuiStudio = Renderer.InstallGuiStudio
+        if type(_ncGuiStudio) == "function" then
+            pcall(_ncGuiStudio, shared, env, game, task, { n = 0 })
+        end
+    end
+    if type(installUiPolish) == "function" then
+        pcall(installUiPolish, shared, env, game, task, { n = 0 })
+    end
+
+    env.NC_ABS = hub
+    notify(GAME_NAME, "Loaded v3 (Spellex Config + Auto Trade + Power Ladder)" .. (extActive and " [ABS_CONFIG]" or ""), 4)
+    return hub
+end
+
+local _absEnv = (type(getgenv) == "function" and getgenv()) or _G
+runABSSystem(Renderer, StudioTab, installUiPolish, _absEnv)
