@@ -7837,20 +7837,44 @@ local function createABSPowerLadder(ctx)
         return out, nextStep
     end
 
+    local function evaluateAutoScale(power)
     local function ensureRecCache()
         if recCache then return recCache end
         local PG = mods.PowerGuide
+        if not PG then return nil, nil end
+        local ratio = math.clamp((tonumber(cfg.powerRatioPct) or 115) / 100, 0.8, 2.5)
+        local bestRaid, bestRaidRec, nextTarget = nil, -1, nil
         if not PG then return nil end
         local cache = { raids = {}, stories = {} }
         local n = 0
         if type(PG.raid) == "function" and mods.Content and type(mods.Content.raids) == "table" then
             local diffs = (mods.Raids and type(mods.Raids.Order) == "table" and mods.Raids.Order) or ctx.raidDiffs
             for _, raid in ipairs(mods.Content.raids) do
+                local diffs = (mods.Raids and type(mods.Raids.Order) == "table" and mods.Raids.Order) or ctx.raidDiffs
                 for _, diff in ipairs(diffs) do
                     local okR, rec = pcall(PG.raid, raid, diff)
                     ctx.restoreIdent()
                     rec = okR and tonumber(rec) or nil
                     if rec and rec > 0 then
+                        local need = math.ceil(rec * ratio)
+                        if power >= need then
+                            if rec > bestRaidRec then
+                                bestRaidRec = rec
+                                bestRaid = {
+                                    mode = "Raid",
+                                    raidBoss = ctx.resolveRaidLabel(raid.id) or tostring(raid.name or raid.id),
+                                    raidDiff = diff,
+                                    rec = rec,
+                                    minPower = need,
+                                }
+                            end
+                        elseif not nextTarget or need < nextTarget.minPower then
+                            nextTarget = {
+                                mode = "Raid",
+                                label = tostring(raid.name or raid.id) .. " [" .. tostring(diff) .. "]",
+                                minPower = need,
+                            }
+                        end
                         cache.raids[#cache.raids + 1] = {
                             raidBoss = ctx.resolveRaidLabel(raid.id) or tostring(raid.name or raid.id),
                             raidDiff = diff,
@@ -7863,6 +7887,10 @@ local function createABSPowerLadder(ctx)
                 end
             end
         end
+        if bestRaid then
+            return bestRaid, nextTarget
+        end
+        local bestStory, bestStoryRec = nil, -1
         if type(PG.story) == "function" and mods.Story and type(mods.Story.stages) == "table" then
             for i, entry in ipairs(mods.Story.stages) do
                 local idx = entry.index or i
@@ -7870,6 +7898,24 @@ local function createABSPowerLadder(ctx)
                 ctx.restoreIdent()
                 rec = okS and tonumber(rec) or nil
                 if rec and rec > 0 then
+                    local need = math.ceil(rec * ratio)
+                    if power >= need then
+                        if rec > bestStoryRec then
+                            bestStoryRec = rec
+                            bestStory = {
+                                mode = "Story Replay",
+                                storyStage = ctx.resolveStoryLabel(idx) or cfg.storyStage,
+                                rec = rec,
+                                minPower = need,
+                            }
+                        end
+                    elseif not nextTarget or need < nextTarget.minPower then
+                        nextTarget = {
+                            mode = "Story",
+                            label = "Story #" .. tostring(idx),
+                            minPower = need,
+                        }
+                    end
                     cache.stories[#cache.stories + 1] = {
                         storyStage = ctx.resolveStoryLabel(idx) or tostring(idx),
                         label = "Story #" .. tostring(idx),
@@ -8323,6 +8369,10 @@ local function createABSTradeController(ctx)
                 return
             end
 
+            local interval = math.max(5, tonumber(cfg.tradeInterval) or 20)
+            if not force and os.clock() - lastAttemptAt < interval then
+                return
+            end
             local target = findMainPlayer()
             if not target then
                 st.tradeStatus = "Main not in server: " .. tostring(cfg.tradeMain)
@@ -8961,12 +9011,21 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
             end
             raiseOwnGui()
         else
+            if hub.renderOff then
+                hub.renderOff = false
+                pcall(function() RunService:Set3dRenderingEnabled(true) end)
+            end
             hub.renderOff = false
             pcall(function() RunService:Set3dRenderingEnabled(true) end)
             destroyCover()
         end
 
         local cap = math.floor(tonumber(cfg.fpsCap) or 0)
+        if cap > 0 and type(setfpscap) == "function" then
+            hub.fpsCapped = pcall(setfpscap, cap)
+        elseif hub.fpsCapped and type(setfpscap) == "function" then
+            hub.fpsCapped = false
+            pcall(setfpscap, 0)
         if type(setfpscap) == "function" then
             if cap > 0 then
                 hub.fpsCapped = pcall(setfpscap, cap)
@@ -9228,8 +9287,11 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
     end
 
     ---------------------------------------------------------------- background workers
+    local function startLoop(interval, fn)
     local function startLoop(interval, fn, initialDelay)
         task.spawn(function()
+            -- Stagger per-account startup so 10+ clients don't hit RPCs on the exact same frame
+            task.wait(0.25 + ((userId % 7) * 0.25))
             -- Stagger per-account & per-worker startup so clients don't hit RPCs on the exact same frame
             task.wait((tonumber(initialDelay) or 0.5) + ((userId % 7) * 0.25))
             while hub.alive do
@@ -9258,10 +9320,12 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
                 applyBattleSpeed()
             end
         end
+    end)
     end, 0.5)
 
     -- 2. Main Farm & World Boss worker
     local lastWbCheck = 0
+    startLoop(3, function()
     startLoop(4, function()
         if not st.profile then return end
         local now = os.clock()
@@ -9495,11 +9559,20 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         end
         local totalCount, totalGoldEarned = 0, 0
         for _batch = 1, 10 do
+            local uids, totalGold = {}, 0
             local uids, totalGold, scanned = {}, 0, 0
             for uid, item in pairs(p[kind]) do
                 scanned += 1
                 if scanned % 25 == 0 then task.wait() end
                 if type(item) == "table" and item.locked ~= true and item.bound ~= true and item.wornBy == nil then
+                    local okQ, quote = pcall(InventorySale.quote, p, kind, uid)
+                    local okV, _, tier = pcall(InventorySale.value, kind, item)
+                    restoreIdent()
+                    local normTier = tier and normalizeTier(tier) or nil
+                    if okQ and type(quote) == "number" and quote > 0 and okV and normTier and picked[normTier] then
+                        uids[#uids + 1] = uid
+                        totalGold += quote
+                        if #uids >= 100 then break end
                     local rawT = itemRawTier(kind, item)
                     local preTier = rawT and normalizeTier(rawT) or nil
                     if preTier and picked[preTier] then
@@ -9522,6 +9595,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
                 totalCount += tonumber(res.count) or #uids
                 totalGoldEarned += tonumber(res.gold) or totalGold
                 if #uids < 100 then break end
+                task.wait(0.2)
                 task.wait(0.25)
             else
                 sellNeedsRefresh = true
@@ -9542,6 +9616,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         end
         local totalCount, totalOre = 0, 0
         for _batch = 1, 10 do
+            local uids = {}
             local uids, scanned = {}, 0
             for uid, item in pairs(p.gear) do
                 scanned += 1
@@ -9563,6 +9638,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
                 totalCount += tonumber(res.count) or #uids
                 totalOre += tonumber(res.ore) or 0
                 if #uids < 100 then break end
+                task.wait(0.2)
                 task.wait(0.25)
             else
                 sellNeedsRefresh = true
@@ -9583,6 +9659,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
                 end
                 return
             end
+            refreshProfile()
             if manual or not st.profile or sellNeedsRefresh then
                 sellNeedsRefresh = false
                 refreshProfile()
@@ -9625,11 +9702,13 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         sellBusy = false
     end
 
+    startLoop(4, function()
     startLoop(12, function()
         if not st.profile then return end
         if cfg.autoSellGear or cfg.autoSalvageGear or cfg.autoSellPets or cfg.autoSellHeroes then
             runSellPass(false)
         end
+    end)
     end, 6)
 
     local gearBusy = false
@@ -9677,6 +9756,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
                             end
                         end
                     end
+                    local chosenUid, chosenItem, chosenLv = nil, nil, nil
                     local chosenUid, chosenItem, chosenLv, scannedG = nil, nil, nil, 0
                     for uid, gItem in pairs(p.gear) do
                         scannedG += 1
@@ -9733,11 +9813,13 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         gearBusy = false
     end
 
+    startLoop(6, function()
     startLoop(10, function()
         if not st.profile then return end
         if cfg.autoEquipTeam or cfg.autoEnhanceGear then
             runGearUpgradePass(false)
         end
+    end)
     end, 7.5)
 
     hub.powerLadder = createABSPowerLadder({
@@ -9767,11 +9849,15 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         refreshProfile = refreshProfile,
     })
 
+    startLoop(5, function()
     startLoop(10, function()
         if hub.powerLadder then hub.powerLadder.step(false) end
+    end)
+    startLoop(2, function()
     end, 4.5)
     startLoop(3, function()
         if hub.tradeCtl then hub.tradeCtl.step(false) end
+    end)
     end, 9)
 
     ---------------------------------------------------------------- GUI window & Studio tab
@@ -9781,6 +9867,7 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
     local window = Renderer:CreateWindow({
         Title = "NC HUB",
         GameName = GAME_NAME,
+        Description = "Null Core | " .. GAME_NAME .. " (v3)",
         Description = "Null Core | " .. GAME_NAME .. " (v3.1)",
         Icon = logo,
         GuiName = "NullCoreR1n",
@@ -10280,4 +10367,43 @@ local function runABSSystem(Renderer, StudioTab, installUiPolish, env)
         cf:AddButton({ Name = "Save Profile", Callback = function() local ok = saveNow(profileFile(cfg.profileName)); notify("Config", ok and ("Saved " .. cfg.profileName) or "Save failed", 3) end })
         cf:AddButton({ Name = "Load Profile", Callback = function()
             local d = readJson(profileFile(cfg.profileName))
+            if d then mergeIntoCfg(d); syncControls(); saveNow(); applyPerf(); notify("Config", "Loaded " .. cfg.profileName, 3)
+            else notify("Config", "Profile not found", 3) end
+        end })
+        cf:AddButton({ Name = "Save As Shared Default", Callback = function() local ok = saveNow(SHARED_FILE); notify("Config", ok and "Saved shared_default.json" or "Save failed", 3) end })
+        cf:AddButton({ Name = "Load Shared Default", Callback = function()
+            local d = readJson(SHARED_FILE)
+            if d then mergeIntoCfg(d); syncControls(); saveNow(); applyPerf(); notify("Config", "Loaded shared_default.json", 3)
+            else notify("Config", "No shared_default.json yet", 3) end
+        end })
+        cf:AddButton({ Name = "Reset To Defaults", Callback = function()
+            for k, v in pairs(DEFAULTS) do cfg[k] = cloneVal(v) end
+            syncControls(); saveNow(); applyPerf(); notify("Config", "Reset all settings to OFF/default", 3)
+        end })
+
+        local pf = tab:AddSection({ Name = "Low CPU & Survival", Column = 2 })
+        pf:AddButton({
+            Name = "Apply Multi-Acc Low CPU Preset",
+            Callback = function()
+                cfg.blackScreen = true
+                cfg.fpsCap = 15
+                cfg.antiAfk = true
+                cfg.autoRejoinKick = true
+                cfg.gameCalm = true
+                cfg.gameNoAtomic = true
+                cfg.gameMuteMusic = true
+                syncControls()
+                saveNow()
+                applyPerf()
+                task.spawn(syncGameSettings)
+            end,
+        })
+        regControl("blackScreen", pf:AddToggle({ Name = "Black Screen (3D Off)", Default = cfg.blackScreen, Callback = function(v) setField("blackScreen", v == true); applyPerf() end }))
+        regControl("fpsCap", pf:AddSlider({ Name = "FPS Cap (0 = Off)", Min = 0, Max = 120, Default = cfg.fpsCap, Increment = 5, Rounding = 0, Callback = function(v) setField("fpsCap", math.floor(tonumber(v) or 0)); applyPerf() end }))
+        regControl("antiAfk", pf:AddToggle({ Name = "Anti-AFK", Default = cfg.antiAfk, Callback = function(v) setField("antiAfk", v == true) end }))
+        regControl("autoRejoinKick", pf:AddToggle({ Name = "Auto Rejoin on Kick", Default = cfg.autoRejoinKick, Callback = function(v) setField("autoRejoinKick", v == true) end }))
+        regControl("gameAutoNext", pf:AddToggle({ Name = "Game: Auto Next Story", Default = cfg.gameAutoNext, Callback = function(v) setField("gameAutoNext", v == true) end }))
+        regControl("gameAutoLevel", pf:AddToggle({ Name = "Game: Auto Level", Default = cfg.gameAutoLevel, Callback = function(v) setField("gameAutoLevel", v == true) end }))
+        regControl("gameAutoEquip", pf:AddToggle({ Name = "Game: Auto Equip", Default = cfg.gameAutoEquip, Callback = function(v) setField("gameAutoEquip", v == true) end }))
+        regControl("gameAutoLoot", pf:AddToggle({ Name = "Game: Auto Loot (15m)", Default = cfg.gameAutoLoot, Callback = function(v) setField("gameAutoLoot", v == true) end }))
 ... [truncated for diff preview]
